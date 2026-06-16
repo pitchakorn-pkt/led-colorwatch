@@ -46,6 +46,9 @@ THRESH = 4.0              # เกณฑ์ NG (ห่างอ้างอิ�
 UVC_UTIL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "tools", "uvc-util")
 C200_VID_PID = "0x291a:0x3369"
+# VID/PID ที่ใช้ผูกกล้องบน Windows (เลือกกล้องด้วยรหัสนี้แทน index คงที่ — สลับพอร์ต USB
+# แล้วยังเจอตัวเดิม) ค่าเริ่มต้น = Anker C200; เปลี่ยนรุ่นกล้องในอนาคตแก้ที่นี่ หรือ --vidpid
+CAMERA_VIDPID = C200_VID_PID
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -162,6 +165,59 @@ def set_exposure(value, cap=None):
     return _set_exposure_opencv(value, cap)
 
 
+# ---------- เลือกกล้องด้วย VID/PID (Windows) ----------
+# ผูกกล้องด้วย VID/PID แทน index คงที่ → สลับพอร์ต/รีบูตแล้วยังเจอตัวเดิม
+# และเปลี่ยนรุ่นกล้องในอนาคตได้แค่แก้ค่า (ไม่กระทบ mac/Linux ซึ่งคืน None แล้วใช้ index เดิม)
+
+def _parse_vidpid(s):
+    """'0x291a:0x3369' หรือ '291A:3369' → ('291A', '3369'); รูปแบบผิด → (None, None)"""
+    try:
+        vid, pid = s.lower().replace("0x", "").split(":")
+        return vid.strip().upper(), pid.strip().upper()
+    except Exception:
+        return None, None
+
+
+def _win_camera_names():
+    """ชื่อกล้องเรียงตาม index ของ OpenCV บน Windows (ผ่าน pygrabber) — [] ถ้าใช้ไม่ได้"""
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+        return FilterGraph().get_input_devices()
+    except Exception:
+        return []
+
+
+def _win_names_for_vidpid(vid, pid):
+    """ชื่อกล้องที่ VID/PID ตรง (Windows, ผ่าน WMI) — ใช้จับคู่กับชื่อจาก pygrabber"""
+    try:
+        q = ("Get-CimInstance Win32_PnPEntity | Where-Object "
+             f"{{ $_.PNPDeviceID -match 'VID_{vid}.*PID_{pid}' }} | "
+             "Select-Object -ExpandProperty Name")
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", q],
+            capture_output=True, text=True, timeout=10)
+        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def find_index_by_vidpid(vidpid):
+    """คืน OpenCV camera index ของกล้องที่ VID/PID ตรง (Windows, best-effort)
+    หาไม่เจอ / ไม่ใช่ Windows / pygrabber ใช้ไม่ได้ → None (ผู้เรียก fallback ไป index เดิม)"""
+    if sys.platform != "win32" or not vidpid:
+        return None
+    vid, pid = _parse_vidpid(vidpid)
+    if not vid or not pid:
+        return None
+    names = _win_camera_names()
+    targets = _win_names_for_vidpid(vid, pid)
+    for i, n in enumerate(names):
+        for t in targets:
+            if n and t and (n.lower() in t.lower() or t.lower() in n.lower()):
+                return i
+    return None
+
+
 # ---------- กล้อง ----------
 
 def open_cap(index):
@@ -215,7 +271,15 @@ EXPOSURE_INIT = DEFAULT_EXPOSURE   # ตั้งจาก --exposure: ล็อ
 
 def capture_loop(ses):
     """thread ถือกล้อง — สลับพรีวิว/ตรวจตาม ses.engine, ปล่อยกล้องเองเมื่อ idle"""
+    global CAM_INDEX
     cap = open_cap(CAM_INDEX)
+    if cap is None:
+        # index ที่จำไว้เปิดไม่ได้ (อาจสลับพอร์ต) — ลองหาใหม่จาก VID/PID (Windows)
+        alt = find_index_by_vidpid(CAMERA_VIDPID)
+        if alt is not None and alt != CAM_INDEX:
+            cap = open_cap(alt)
+            if cap is not None:
+                CAM_INDEX = alt
     if cap is None:
         with ses.lock:
             ses.cam_error = (f"เปิดกล้อง index {CAM_INDEX} ไม่ได้ — "
@@ -719,10 +783,12 @@ def index():
 
 
 def main():
-    global CAM_INDEX, EXPOSURE_INIT, THRESH
+    global CAM_INDEX, EXPOSURE_INIT, THRESH, CAMERA_VIDPID
     p = argparse.ArgumentParser()
     p.add_argument("--cam", type=int, default=None,
-                   help="camera index (ไม่ใส่ = ใช้ค่าที่จำไว้ใน config.json หรือ 0)")
+                   help="camera index (ไม่ใส่ = หาจาก VID/PID ก่อน แล้วค่อยใช้ค่าที่จำไว้/0)")
+    p.add_argument("--vidpid", default=None,
+                   help="ผูกกล้องด้วย VID:PID เช่น 0x291a:0x3369 (Windows) แทน index คงที่; จำถาวร")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--exposure", type=int, default=DEFAULT_EXPOSURE,
@@ -733,7 +799,21 @@ def main():
                         f"ใส่แล้วจำถาวร")
     args = p.parse_args()
     cfg = load_config()
-    CAM_INDEX = args.cam if args.cam is not None else cfg.get("cam_index", 0)
+    # VID/PID ที่จะใช้ผูกกล้อง: --vidpid > ค่าใน config > ค่าเริ่มต้น (C200)
+    CAMERA_VIDPID = args.vidpid or cfg.get("cam_vidpid") or C200_VID_PID
+    if args.vidpid:
+        cfg["cam_vidpid"] = args.vidpid
+        save_config(cfg)
+    # เลือก index: --cam (ระบุตรงๆ) > หาจาก VID/PID (Windows) > ค่าที่จำไว้ > 0
+    if args.cam is not None:
+        CAM_INDEX = args.cam
+    else:
+        idx = find_index_by_vidpid(CAMERA_VIDPID)
+        if idx is not None:
+            CAM_INDEX = idx
+            print(f"พบกล้อง VID/PID {CAMERA_VIDPID} ที่ index {idx}")
+        else:
+            CAM_INDEX = cfg.get("cam_index", 0)
     EXPOSURE_INIT = None if args.exposure == 0 else args.exposure
     if args.thresh is not None:        # ระบุมา → ใช้ + จำถาวร
         THRESH = args.thresh

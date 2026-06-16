@@ -5,3 +5,5 @@ numpy>=1.24
 fastapi>=0.110
 uvicorn>=0.27
 pydantic>=2.0
+# Windows: เลือกกล้องด้วย VID/PID (ดึงรายชื่อกล้อง DirectShow ตามลำดับ index)
+pygrabber>=0.2; sys_platform == "win32"
