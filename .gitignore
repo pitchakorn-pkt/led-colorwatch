@@ -12,3 +12,6 @@ calibration.json
 
 # OS
 .DS_Store
+
+# camera snapshots / tuning images (รูปทดสอบ — ไม่ commit)
+*.png
